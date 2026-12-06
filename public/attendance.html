@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PHFI Training Attendance Monitor</title>
+  <link rel="stylesheet" href="/style.css">
+  <style>
+    .toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+    .toolbar select,.toolbar input{flex:1;min-width:130px}
+    .tag{display:inline-block;padding:3px 8px;border-radius:16px;border:1px solid var(--bd);font-size:12px}
+    .tag.present{color:var(--ok);border-color:var(--ok)}
+    .tag.absent{color:var(--no);border-color:var(--no)}
+    .tag.late{color:#b7791f;border-color:#b7791f}
+    .grid2{display:grid;grid-template-columns:1fr;gap:12px}
+    @media(min-width:800px){.grid2{grid-template-columns:1fr 1fr}}
+    textarea{font:inherit;color:var(--tx);background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:9px 10px;width:100%;min-height:76px;resize:vertical}
+    .navlinks{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+    .navlinks a{color:var(--ac);text-decoration:none;font-size:13px}
+    .muted{color:var(--mu);font-size:12px}
+    .formrow{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin:8px 0}
+    .formrow>*{min-width:0}
+    .table-status{min-width:125px}
+    .file-hidden{display:none}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>PHFI Training Attendance Monitor</h1>
+      <div class="muted">Centre-wise · Faculty-wise · Participant-wise · 14-day monitoring</div>
+    </div>
+    <div class="navlinks">
+      <span class="status" id="status"></span>
+      <a href="/">Home</a>
+      <a href="/dashboard">Dashboard</a>
+      <a href="/survey">Surveyor app</a>
+      <a href="/insights">Insights</a>
+    </div>
+  </header>
+  <div id="app"></div>
+</div>
+
+<script src="/common.js"></script>
+<script>
+(function () {
+  'use strict';
+  var h = App.h, uid = App.uid, S = function () { return App.state; };
+  var activeSessionId = '', activeDay = 1, programmeStart = '';
+  var flash = '', flashTimer = null;
+
+  function say(message) {
+    flash = message;
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(function () { flash = ''; App.request(); }, 6500);
+    App.request();
+  }
+  function today() { return new Date().toISOString().slice(0, 10); }
+  function dateForDay(day) {
+    var base = programmeStart || (currentSession() && currentSession().date) || today();
+    var d = new Date(base + 'T12:00:00');
+    d.setDate(d.getDate() + Number(day) - 1);
+    return d.toISOString().slice(0, 10);
+  }
+  function currentSession() {
+    return S().sessions.find(function (x) { return x.id === activeSessionId; }) || S().sessions[0] || null;
+  }
+  function sessionPeople(session) {
+    return session ? S().participants.filter(function (p) { return p.sessionId === session.id; }) : [];
+  }
+  function isAttendanceRecord(r) {
+    return r.kind === 'attendance' || !r.kind;
+  }
+  function getAttendance(sessionId, personId, date) {
+    return S().responses.find(function (r) {
+      return r.sessionId === sessionId && r.participantId === personId && r.date === date && isAttendanceRecord(r);
+    }) || null;
+  }
+  function recordStatus(record) {
+    if (!record) return 'Pending';
+    if (record.status) return record.status;
+    return record.present ? 'Present' : 'Absent';
+  }
+  function csvCell(value) {
+    var text = value == null ? '' : String(value);
+    if (/^[=+\-@\t\r]/.test(text)) text = "'" + text;
+    return /[",\n\r]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+  }
+  function download(name, content, mime) {
+    var link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([content], { type: mime }));
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(function () { URL.revokeObjectURL(link.href); }, 2000);
+  }
+  function parseCSV(text) {
+    text = String(text || '').replace(/^\uFEFF/, '');
+    var rows = [], row = [], value = '', quoted = false;
+    for (var i = 0; i < text.length; i++) {
+      var ch = text[i];
+      if (ch === '"' && quoted && text[i + 1] === '"') { value += '"'; i++; }
+      else if (ch === '"') quoted = !quoted;
+      else if (ch === ',' && !quoted) { row.push(value); value = ''; }
+      else if ((ch === '\n' || ch === '\r') && !quoted) {
+        if (ch === '\r' && text[i + 1] === '\n') i++;
+        row.push(value);
+        if (row.some(function (x) { return x.trim(); })) rows.push(row);
+        row = []; value = '';
+      } else value += ch;
+    }
+    row.push(value);
+    if (row.some(function (x) { return x.trim(); })) rows.push(row);
+    return rows;
+  }
+  function sendChunks(ops) {
+    for (var i = 0; i < ops.length; i += 300) App.send(ops.slice(i, i + 300));
+  }
+  function attendanceData(session, person, day, date, status, source) {
+    var old = getAttendance(session.id, person.id, date);
+    var id = old ? old.id : uid();
+    return {
+      op: 'set', col: 'responses', id: id,
+      data: {
+        kind: 'attendance', sessionId: session.id, participantId: person.id,
+        name: person.name, category: person.category || 'Participant',
+        center: session.center, surveyor: session.surveyor || '',
+        batch: session.batch || '', date: date, day: Number(day),
+        status: status, present: status === 'Present' || status === 'Late',
+        source: source || 'Manual', answers: old && old.answers ? old.answers : {},
+        ts: Date.now()
+      }
+    };
+  }
+  function setPersonAttendance(session, person, day, status, source) {
+    var date = dateForDay(day), old = getAttendance(session.id, person.id, date);
+    if (status === 'Pending') {
+      if (old) App.del('responses', old.id);
+      else return;
+    } else {
+      App.send([attendanceData(session, person, day, date, status, source)]);
+    }
+    App.log('Attendance Monitor', person.name + ' marked ' + status + ' for Day ' + day + ' at ' + session.center);
+  }
+  function changeAttendance(personId, status) {
+    var session = currentSession();
+    if (!session) return;
+    var person = sessionPeople(session).find(function (p) { return p.id === personId; });
+    if (!person) return;
+    setPersonAttendance(session, person, activeDay, status, 'Manual');
+  }
+  function bulkAttendance(status) {
+    var session = currentSession();
+    if (!session) return;
+    var date = dateForDay(activeDay);
+    var people = sessionPeople(session);
+    var ops = people.map(function (person) {
+      return attendanceData(session, person, activeDay, date, status, 'Manual bulk mark');
+    });
+    if (ops.length) {
+      sendChunks(ops);
+      App.log('Attendance Monitor', 'Day ' + activeDay + ' bulk-marked ' + status + ' at ' + session.center);
+      say(people.length + ' records marked ' + status + '.');
+    }
+  }
+  function downloadMasterTemplate() {
+    var rows = [
+      ['person_id','person_name','category','email','mobile','designation','specialty','centre_id','centre_name','state','district','programme_batch','module','faculty_id','faculty_name','session_date','surveyor_name'],
+      ['P001','Dr Sample Participant','Participant','participant@example.org','9876543210','Medical Officer','General Medicine','TC001','Training Centre Example','Odisha','Khordha','Induction Batch 1','Module 1','F001','Dr Sample Faculty','',''],
+      ['F001','Dr Sample Faculty','Faculty','faculty@example.org','9876501234','Resource Person','Public Health','TC001','Training Centre Example','Odisha','Khordha','Induction Batch 1','Module 1','','','','']
+    ];
+    download('phfi_training_centre_faculty_participant_template.csv',
+      '\ufeff' + rows.map(function (r) { return r.map(csvCell).join(','); }).join('\r\n'),
+      'text/csv;charset=utf-8');
+  }
+  function importMasterCSV(file) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var rows = parseCSV(reader.result);
+        if (rows.length < 2) throw new Error('The CSV has no data rows.');
+        var headers = rows.shift().map(function (x) { return x.trim().toLowerCase().replace(/[\s-]+/g, '_'); });
+        function col() {
+          for (var i = 0; i < arguments.length; i++) {
+            var index = headers.indexOf(arguments[i]);
+            if (index >= 0) return index;
+          }
+          return -1;
+        }
+        var c = {
+          id: col('person_id','participant_id','faculty_id','id'),
+          name: col('person_name','name','full_name'),
+          category: col('category','person_type','type'),
+          email: col('email','email_address'),
+          mobile: col('mobile','phone','mobile_number'),
+          designation: col('designation'), specialty: col('specialty','speciality'),
+          centreId: col('centre_id','center_id'), centre: col('centre_name','center_name','centre','center'),
+          state: col('state'), district: col('district'),
+          batch: col('programme_batch','program_batch','batch','programme'),
+          module: col('module','module_name'),
+          facultyId: col('faculty_id','assigned_faculty_id'),
+          facultyName: col('faculty_name','assigned_faculty_name'),
+          date: col('session_date','date'), surveyor: col('surveyor_name','surveyor')
+        };
+        if (c.name < 0 || c.category < 0 || c.centre < 0 || c.batch < 0) {
+          throw new Error('Required columns: person_name, category, centre_name and programme_batch. Download the sample template.');
+        }
+        var existingSessions = S().sessions.slice(), existingPeople = S().participants.slice();
+        var sessionMap = {}, personMap = {}, opsByKey = {}, added = 0, updated = 0, skipped = 0, errors = [];
+        function keyPart(value) { return String(value || '').trim().toLowerCase(); }
+        existingSessions.forEach(function (s) {
+          sessionMap[[keyPart(s.centreId || s.center),keyPart(s.batch),s.date || '',keyPart(s.surveyor)].join('|')] = s;
+        });
+        existingPeople.forEach(function (p) {
+          var base = p.sessionId + '|';
+          if (p.externalId) personMap[base + 'id:' + keyPart(p.externalId)] = p;
+          if (p.email) personMap[base + 'email:' + keyPart(p.email)] = p;
+          personMap[base + 'name:' + keyPart(p.name)] = p;
+        });
+        rows.forEach(function (row, rowIndex) {
+          function value(field) { return c[field] < 0 ? '' : String(row[c[field]] || '').trim(); }
+          var name = value('name'), category = value('category').toLowerCase();
+          var centre = value('centre'), batch = value('batch'), sessionDate = value('date') || today();
+          var surveyor = value('surveyor'), externalId = value('id'), email = value('email');
+          if (!name || !centre || !batch || ['faculty','participant'].indexOf(category) < 0) {
+            skipped++; errors.push('Row ' + (rowIndex + 2) + ': check name, category, centre and programme batch.'); return;
+          }
+          var sessionKey = [keyPart(value('centreId') || centre),keyPart(batch),sessionDate,keyPart(surveyor)].join('|');
+          var session = sessionMap[sessionKey];
+          if (!session) {
+            session = {
+              id: uid(), center: centre, centreId: value('centreId'),
+              surveyor: surveyor, date: sessionDate, batch: batch,
+              state: value('state'), district: value('district'), created: Date.now()
+            };
+            sessionMap[sessionKey] = session;
+            opsByKey['sessions|' + session.id] = { op: 'set', col: 'sessions', id: session.id, data: session };
+            existingSessions.push(session);
+          } else {
+            var sessionUpdate = {
+              center: centre, centreId: value('centreId') || session.centreId || '',
+              state: value('state') || session.state || '',
+              district: value('district') || session.district || ''
+            };
+            opsByKey['sessions|' + session.id] = { op: 'set', col: 'sessions', id: session.id, data: sessionUpdate };
+          }
+          var personKeyBase = session.id + '|';
+          var old = (externalId && personMap[personKeyBase + 'id:' + keyPart(externalId)]) ||
+            (email && personMap[personKeyBase + 'email:' + keyPart(email)]) ||
+            personMap[personKeyBase + 'name:' + keyPart(name)];
+          var personId = old ? old.id : uid();
+          var personData = {
+            name: name, sessionId: session.id, ts: Date.now(),
+            externalId: externalId, category: category === 'faculty' ? 'Faculty' : 'Participant',
+            email: email, mobile: value('mobile'), designation: value('designation'),
+            specialty: value('specialty'), centreId: value('centreId'), centre: centre,
+            state: value('state'), district: value('district'), batch: batch,
+            module: value('module'), facultyId: value('facultyId'), facultyName: value('facultyName')
+          };
+          opsByKey['participants|' + personId] = { op: 'set', col: 'participants', id: personId, data: personData };
+          var indexed = Object.assign({ id: personId }, personData);
+          if (externalId) personMap[personKeyBase + 'id:' + keyPart(externalId)] = indexed;
+          if (email) personMap[personKeyBase + 'email:' + keyPart(email)] = indexed;
+          personMap[personKeyBase + 'name:' + keyPart(name)] = indexed;
+          if (old) updated++; else added++;
+        });
+        var ops = Object.keys(opsByKey).map(function (key) { return opsByKey[key]; });
+        if (!ops.length) throw new Error('No valid rows were found.');
+        sendChunks(ops);
+        App.log('Attendance Monitor', 'Master CSV upload: ' + added + ' added, ' + updated + ' updated, ' + skipped + ' skipped');
+        say('Master upload complete: ' + added + ' added, ' + updated + ' updated, ' + skipped + ' skipped.');
+        if (errors.length) alert(errors.slice(0, 30).join('\n'));
+      } catch (error) {
+        alert('Master CSV upload failed: ' + error.message);
+      }
+    };
+    reader.readAsText(file);
+  }
+  function importMeetingCSV(file, markMissingAbsent) {
+    var session = currentSession();
+    if (!session) { say('Upload the centre-wise master CSV first.'); return; }
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var rows = parseCSV(reader.result);
+        if (rows.length < 2) throw new Error('The meeting CSV has no data rows.');
+        var headers = rows.shift().map(function (x) { return x.trim().toLowerCase().replace(/[\s-]+/g, '_'); });
+        function col() {
+          for (var i=0;i<arguments.length;i++) { var n=headers.indexOf(arguments[i]); if(n>=0)return n; }
+          return -1;
+        }
+        var nameCol=col('name','attendee_name','participant_name','user_name','display_name');
+        var emailCol=col('email','email_address','attendee_email','participant_email','user_email');
+        var statusCol=col('status','attendance_status','participant_status','meeting_status');
+        if(nameCol<0&&emailCol<0) throw new Error('Could not find a Name or Email column in the meeting report.');
+        var people=sessionPeople(session), byEmail={}, byName={}, matched={}, ops=[], unmatched=[];
+        people.forEach(function(p){
+          if(p.email)byEmail[String(p.email).trim().toLowerCase()]=p;
+          var name=String(p.name||'').trim().toLowerCase();
+          if(name)byName[name]=p;
+        });
+        var date=dateForDay(activeDay), matchedCount=0;
+        rows.forEach(function(row){
+          var name=nameCol>=0?String(row[nameCol]||'').trim():'';
+          var email=emailCol>=0?String(row[emailCol]||'').trim().toLowerCase():'';
+          var p=(email&&byEmail[email])||(name&&byName[name]);
+          if(!p){if(name||email)unmatched.push(name||email);return;}
+          var raw=statusCol>=0?String(row[statusCol]||'').trim().toLowerCase():'';
+          var status=/absent|no[\s-]?show|missed|not[\s-]?attended/.test(raw)?'Absent':/late/.test(raw)?'Late':'Present';
+          ops.push(attendanceData(session,p,activeDay,date,status,'Meeting CSV import'));
+          matched[p.id]=true; matchedCount++;
+        });
+        if(markMissingAbsent){
+          people.forEach(function(p){if(!matched[p.id])ops.push(attendanceData(session,p,activeDay,date,'Absent','Meeting CSV import - not listed'))});
+        }
+        if(ops.length)sendChunks(ops);
+        App.log('Attendance Monitor','Meeting CSV imported for Day '+activeDay+' at '+session.center+': '+matchedCount+' matched');
+        say(matchedCount+' meeting records matched; '+unmatched.length+' unmatched rows.');
+        if(unmatched.length)alert('These meeting-report entries did not match the selected centre roster:\n'+unmatched.slice(0,30).join('\n'));
+      } catch(error) { alert('Meeting attendance import failed: '+error.message); }
+    };
+    reader.readAsText(file);
+  }
+  function saveReview(personId, pre, post, feedback) {
+    var session=currentSession(), person=sessionPeople(session).find(function(p){return p.id===personId;});
+    if(!session||!person)return;
+    var date=dateForDay(activeDay), old=S().responses.find(function(r){
+      return r.kind==='learning-review'&&r.sessionId===session.id&&r.participantId===personId&&Number(r.day)===Number(activeDay);
+    });
+    App.set('responses',old?old.id:uid(),{
+      kind:'learning-review',sessionId:session.id,participantId:person.id,name:person.name,
+      category:person.category||'Participant',center:session.center,batch:session.batch||'',
+      date:date,day:Number(activeDay),preTest:pre,postTest:post,participantFeedback:feedback,ts:Date.now()
+    });
+    App.log('Attendance Monitor','Pre/post-test and participant feedback saved for '+person.name+' (Day '+activeDay+')');
+    say('Participant test and feedback saved.');
+  }
+  function saveFacultyReview(facultyId, contentRating, deliveryRating, feedback) {
+    var session=currentSession(), faculty=sessionPeople(session).find(function(p){return p.id===facultyId;});
+    if(!session||!faculty)return;
+    var date=dateForDay(activeDay), old=S().responses.find(function(r){
+      return r.kind==='faculty-feedback'&&r.sessionId===session.id&&r.facultyId===facultyId&&Number(r.day)===Number(activeDay);
+    });
+    App.set('responses',old?old.id:uid(),{
+      kind:'faculty-feedback',sessionId:session.id,facultyId:faculty.id,facultyName:faculty.name,
+      center:session.center,batch:session.batch||'',date:date,day:Number(activeDay),
+      contentRating:contentRating,deliveryRating:deliveryRating,facultyFeedback:feedback,ts:Date.now()
+    });
+    App.log('Attendance Monitor','Faculty feedback saved for '+faculty.name+' (Day '+activeDay+')');
+    say('Faculty feedback saved.');
+  }
+  function render() {
+    var app=document.getElementById('app'); app.textContent='';
+    if(!App.loaded){app.appendChild(h('div',{class:'card empty'},['Loading training records...']));return;}
+    var sessions=S().sessions;
+    if(!activeSessionId&&sessions.length){activeSessionId=sessions[0].id;programmeStart=sessions[0].date||today();}
+    if(!sessions.some(function(s){return s.id===activeSessionId;})&&sessions.length){activeSessionId=sessions[0].id;programmeStart=sessions[0].date||today();}
+    var session=currentSession();
+    if(!programmeStart)programmeStart=(session&&session.date)||today();
+    if(flash)app.appendChild(h('div',{class:'okmsg'},[flash]));
+
+    var masterInput=h('input',{type:'file',accept:'.csv,text/csv',class:'file-hidden',onchange:function(e){if(e.target.files[0])importMasterCSV(e.target.files[0]);e.target.value='';}});
+    app.appendChild(h('div',{class:'card'},[
+      h('h2',{},['Master roster upload']),
+      h('p',{class:'mu'},['Use one CSV containing faculty and participants. Rows are grouped into centre, programme/batch and session date. Participants retain the faculty mapping supplied in the Faculty ID / Faculty Name columns.']),
+      h('div',{class:'toolbar'},[
+        h('button',{class:'b',onclick:downloadMasterTemplate},['Download sample CSV']),
+        h('button',{class:'b p',onclick:function(){masterInput.click();}},['Upload completed master CSV']),
+        masterInput
+      ]),
+      h('p',{class:'muted'},['Required columns: person_name, category (Faculty or Participant), centre_name and programme_batch. Existing records are matched by Person ID or email within the same centre/batch session.'])
+    ]));
+
+    var sessionSelect=h('select',{onchange:function(e){
+      activeSessionId=e.target.value;
+      var selected=currentSession();programmeStart=(selected&&selected.date)||today();activeDay=1;App.request();
+    }},sessions.map(function(s){var o=h('option',{value:s.id},[s.center+' · '+(s.batch||'No batch')+' · '+(s.date||'No date')]);if(s.id===activeSessionId)o.selected=true;return o;}));
+    var startInput=h('input',{type:'date',value:programmeStart,onchange:function(e){programmeStart=e.target.value||today();App.request();}});
+    var daySelect=h('select',{onchange:function(e){activeDay=Number(e.target.value);App.request();}},Array.from({length:14},function(_,i){var n=i+1,o=h('option',{value:n},['Day '+n+' · '+dateForDay(n)]);if(n===activeDay)o.selected=true;return o;}));
+    app.appendChild(h('div',{class:'card'},[
+      h('h2',{},['Select training centre / programme']),
+      h('div',{class:'toolbar'},[sessionSelect,startInput,daySelect]),
+      h('p',{class:'muted'},[session?'Selected centre: '+session.center+' · Programme: '+(session.batch||'')+' · Day '+activeDay+' date: '+dateForDay(activeDay):'Upload the master CSV to create your centre rosters.'])
+    ]));
+
+    if(!session){
+      app.appendChild(h('div',{class:'card empty'},['No training centre rosters are available yet. Download the sample CSV, fill in the faculty and participant details, then upload it here.']));
+      return;
+    }
+    var people=sessionPeople(session), date=dateForDay(activeDay);
+    var attendance=people.map(function(p){return {person:p,record:getAttendance(session.id,p.id,date),status:recordStatus(getAttendance(session.id,p.id,date))};});
+    var present=attendance.filter(function(x){return x.status==='Present'||x.status==='Late';}).length;
+    var absent=attendance.filter(function(x){return x.status==='Absent';}).length;
+    var pending=people.length-present-absent;
+    function stat(value,label){return h('div',{class:'stat'},[h('b',{},[value]),h('span',{},[label])]);}
+    app.appendChild(h('div',{class:'stats'},[
+      stat(people.length,'Faculty and participants'),
+      stat(present,'Present / late'),
+      stat(absent,'Absent'),
+      stat(people.length?Math.round(present*100/people.length)+'%':'-','Day '+activeDay+' attendance')
+    ]));
+
+    var meetingInput=h('input',{type:'file',accept:'.csv,text/csv',class:'file-hidden',onchange:function(e){
+      if(e.target.files[0])importMeetingCSV(e.target.files[0],markMissing.checked);
+      e.target.value='';
+    }});
+    var markMissing=h('input',{type:'checkbox'});
+    markMissing.checked=false;
+    var table=h('table',{},[
+      h('tr',{},['Participant / Faculty','Category','Module','Assigned faculty','Email','Attendance status'].map(function(x){return h('th',{},[x]);}))
+    ]);
+    attendance.forEach(function(item){
+      var p=item.person;
+      var status=h('select',{class:'table-status',onchange:function(e){changeAttendance(p.id,e.target.value);}},['Pending','Present','Absent','Late'].map(function(x){var o=h('option',{value:x},[x]);if(x===item.status)o.selected=true;return o;}));
+      var faculty=p.facultyName||p.facultyId||'-';
+      table.appendChild(h('tr',{},[
+        h('td',{},[p.name]),
+        h('td',{},[p.category||'Participant']),
+        h('td',{},[faculty]),
+        h('td',{},[p.email||'-']),
+        h('td',{},[status])
+      ]));
+    });
+    var tracker=h('div',{class:'card'},[
+      h('h2',{},['Day '+activeDay+' attendance register']),
+      h('div',{class:'toolbar'},[
+        h('button',{class:'b',onclick:function(){bulkAttendance('Present');}},['Mark all present']),
+        h('button',{class:'b',onclick:function(){bulkAttendance('Absent');}},['Mark all absent']),
+        h('button',{class:'b',onclick:function(){bulkAttendance('Pending');}},['Clear day attendance']),
+        h('button',{class:'b p',onclick:function(){meetingInput.click();}},['Import Zoom / Teams attendance CSV']),
+        meetingInput
+      ]),
+      h('label',{class:'mu',style:'display:flex;gap:8px;align-items:center;margin-top:10px'},[markMissing,'Mark roster members missing from the uploaded report as Absent']),
+      h('div',{class:'scroll',style:'margin-top:10px'},[table]),
+      h('p',{class:'muted'},[pending+' records are still pending for this day. Attendance is stored centrally and synchronised with other open project pages.'])
+    ]);
+    app.appendChild(tracker);
+
+    var dayTable=h('table',{},[h('tr',{},['Day','Date','Present','Absent','Pending','Attendance %'].map(function(x){return h('th',{},[x]);}))]);
+    for(var d=1;d<=14;d++){
+      var ddate=dateForDay(d),dayStatus=people.map(function(p){return recordStatus(getAttendance(session.id,p.id,ddate));});
+      var dp=dayStatus.filter(function(x){return x==='Present'||x==='Late';}).length;
+      var da=dayStatus.filter(function(x){return x==='Absent';}).length;
+      var dpend=people.length-dp-da;
+      var cells=['Day '+d,ddate,dp,da,dpend,people.length?Math.round(dp*100/people.length)+'%':'-'];
+      dayTable.appendChild(h('tr',{},cells.map(function(x){return h('td',{},[x]);})));
+    }
+    var exportAttendance=h('button',{class:'b',onclick:function(){
+      var rows=[['Day','Date','Centre','Programme batch','Person ID','Name','Category','Faculty ID','Faculty Name','Attendance']];
+      people.forEach(function(p){for(var day=1;day<=14;day++){var dt=dateForDay(day),r=getAttendance(session.id,p.id,dt);rows.push([day,dt,session.center,session.batch,p.externalId||p.id,p.name,p.category||'Participant',p.facultyId||'',p.facultyName||'',recordStatus(r)]);}});
+      download('attendance-14-days-'+String(session.center).replace(/[^a-z0-9]+/gi,'-')+'.csv','\ufeff'+rows.map(function(row){return row.map(csvCell).join(',');}).join('\r\n'),'text/csv');
+    }},['Export 14-day attendance CSV']);
+    app.appendChild(h('div',{class:'card'},[
+      h('h2',{},['14-day attendance summary']),
+      h('div',{class:'scroll'},[dayTable]),
+      h('div',{class:'toolbar',style:'margin-top:10px'},[exportAttendance])
+    ]));
+
+    var participants=people.filter(function(p){return p.category!=='Faculty';});
+    var participantSelect=h('select',{},participants.map(function(p){return h('option',{value:p.id},[p.name]);}));
+    var preInput=h('input',{type:'number',min:0,max:100,step:'0.1',placeholder:'Pre-test score (%)'});
+    var postInput=h('input',{type:'number',min:0,max:100,step:'0.1',placeholder:'Post-test score (%)'});
+    var participantFeedback=h('textarea',{rows:3,placeholder:'Participant feedback: learning experience, relevance, suggestions...'});
+    var saveParticipant=h('button',{class:'b p',onclick:function(){
+      if(!participantSelect.value){say('No participant is available in this centre roster.');return;}
+      var pre=preInput.value,post=postInput.value;
+      if((pre!==''&&(Number(pre)<0||Number(pre)>100))||(post!==''&&(Number(post)<0||Number(post)>100))){say('Test scores must be between 0 and 100.');return;}
+      saveReview(participantSelect.value,pre,post,participantFeedback.value.trim());
+    }},['Save pre/post-test and feedback']);
+    app.appendChild(h('div',{class:'card'},[
+      h('h2',{},['Day-wise pre-test, post-test and participant feedback']),
+      h('div',{class:'formrow'},[participantSelect,preInput,postInput]),
+      participantFeedback,
+      h('div',{class:'toolbar',style:'margin-top:8px'},[saveParticipant])
+    ]));
+
+    var faculty=people.filter(function(p){return p.category==='Faculty';});
+    var facultySelect=h('select',{},faculty.map(function(p){return h('option',{value:p.id},[p.name]);}));
+    var contentRating=h('select',{},['','1','2','3','4','5'].map(function(v){return h('option',{value:v},[v||'Content rating (1-5)']);}));
+    var deliveryRating=h('select',{},['','1','2','3','4','5'].map(function(v){return h('option',{value:v},[v||'Teaching / engagement (1-5)']);}));
+    var facultyFeedback=h('textarea',{rows:3,placeholder:'Faculty feedback, observations, challenges and recommendations...'});
+    var saveFaculty=h('button',{class:'b p',onclick:function(){
+      if(!facultySelect.value){say('No faculty is available in this centre roster.');return;}
+      saveFacultyReview(facultySelect.value,contentRating.value,deliveryRating.value,facultyFeedback.value.trim());
+    }},['Save faculty feedback']);
+    app.appendChild(h('div',{class:'card'},[
+      h('h2',{},['Faculty feedback']),
+      h('div',{class:'formrow'},[facultySelect,contentRating,deliveryRating]),
+      facultyFeedback,
+      h('div',{class:'toolbar',style:'margin-top:8px'},[saveFaculty])
+    ]));
+
+    var reviewRows=S().responses.filter(function(r){return r.sessionId===session.id&&(r.kind==='learning-review'||r.kind==='faculty-feedback');}).sort(function(a,b){return b.ts-a.ts;});
+    var reviewTable=h('table',{},[h('tr',{},['Day / Date','Type','Name','Pre-test','Post-test','Ratings','Feedback'].map(function(x){return h('th',{},[x]);}))]);
+    reviewRows.slice(0,100).forEach(function(r){
+      var isFaculty=r.kind==='faculty-feedback';
+      var person=people.find(function(p){return p.id===(isFaculty?r.facultyId:r.participantId);});
+      reviewTable.appendChild(h('tr',{},[
+        h('td',{},['Day '+r.day+' · '+r.date]),
+        h('td',{},[isFaculty?'Faculty feedback':'Participant feedback']),
+        h('td',{},[person?person.name:(r.facultyName||r.name||'-')]),
+        h('td',{},[isFaculty?'-':(r.preTest===''?'—':String(r.preTest)+'%')]),
+        h('td',{},[isFaculty?'-':(r.postTest===''?'—':String(r.postTest)+'%')]),
+        h('td',{},[isFaculty?'Content '+(r.contentRating||'-')+' / Delivery '+(r.deliveryRating||'-'):'-']),
+        h('td',{},[isFaculty?r.facultyFeedback:(r.participantFeedback||'-')])
+      ]));
+    });
+    app.appendChild(h('div',{class:'card'},[
+      h('h2',{},['Test and feedback history']),
+      reviewRows.length?h('div',{class:'scroll'},[reviewTable]):h('p',{class:'mu'},['No pre/post-test or feedback records have been submitted for this centre yet.'])
+    ]));
+  }
+
+  App.start(render);
+})();
+</script>
+</body>
+</html>
