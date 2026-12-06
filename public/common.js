@@ -1,6 +1,6 @@
 // Shared client code: talks to the server, keeps live data in sync, renders safely.
 (function () {
-  var App = (window.App = { state: { sessions: [], participants: [], responses: [], log: [], config: [] }, loaded: false });
+  var App = (window.App = { state: { sessions: [], participants: [], responses: [], attendance: [], reviews: [], log: [], config: [] }, loaded: false });
   App.uid = function () { return Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-3); };
 
   App.h = function h(tag, attrs, kids) {

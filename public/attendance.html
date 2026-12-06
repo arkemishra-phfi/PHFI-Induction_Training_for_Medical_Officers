@@ -73,7 +73,7 @@
     return r.kind === 'attendance' || !r.kind;
   }
   function getAttendance(sessionId, personId, date) {
-    return S().responses.find(function (r) {
+    return S().attendance.find(function (r) {
       return r.sessionId === sessionId && r.participantId === personId && r.date === date && isAttendanceRecord(r);
     }) || null;
   }
@@ -122,7 +122,7 @@
     var old = getAttendance(session.id, person.id, date);
     var id = old ? old.id : uid();
     return {
-      op: 'set', col: 'responses', id: id,
+      op: 'set', col: 'attendance', id: id,
       data: {
         kind: 'attendance', sessionId: session.id, participantId: person.id,
         name: person.name, category: person.category || 'Participant',
@@ -137,7 +137,7 @@
   function setPersonAttendance(session, person, day, status, source) {
     var date = dateForDay(day), old = getAttendance(session.id, person.id, date);
     if (status === 'Pending') {
-      if (old) App.del('responses', old.id);
+      if (old) App.del('attendance', old.id);
       else return;
     } else {
       App.send([attendanceData(session, person, day, date, status, source)]);
@@ -326,10 +326,10 @@
   function saveReview(personId, pre, post, feedback) {
     var session=currentSession(), person=sessionPeople(session).find(function(p){return p.id===personId;});
     if(!session||!person)return;
-    var date=dateForDay(activeDay), old=S().responses.find(function(r){
+    var date=dateForDay(activeDay), old=S().reviews.find(function(r){
       return r.kind==='learning-review'&&r.sessionId===session.id&&r.participantId===personId&&Number(r.day)===Number(activeDay);
     });
-    App.set('responses',old?old.id:uid(),{
+    App.set('reviews',old?old.id:uid(),{
       kind:'learning-review',sessionId:session.id,participantId:person.id,name:person.name,
       category:person.category||'Participant',center:session.center,batch:session.batch||'',
       date:date,day:Number(activeDay),preTest:pre,postTest:post,participantFeedback:feedback,ts:Date.now()
@@ -340,10 +340,10 @@
   function saveFacultyReview(facultyId, contentRating, deliveryRating, feedback) {
     var session=currentSession(), faculty=sessionPeople(session).find(function(p){return p.id===facultyId;});
     if(!session||!faculty)return;
-    var date=dateForDay(activeDay), old=S().responses.find(function(r){
+    var date=dateForDay(activeDay), old=S().reviews.find(function(r){
       return r.kind==='faculty-feedback'&&r.sessionId===session.id&&r.facultyId===facultyId&&Number(r.day)===Number(activeDay);
     });
-    App.set('responses',old?old.id:uid(),{
+    App.set('reviews',old?old.id:uid(),{
       kind:'faculty-feedback',sessionId:session.id,facultyId:faculty.id,facultyName:faculty.name,
       center:session.center,batch:session.batch||'',date:date,day:Number(activeDay),
       contentRating:contentRating,deliveryRating:deliveryRating,facultyFeedback:feedback,ts:Date.now()
@@ -351,6 +351,96 @@
     App.log('Attendance Monitor','Faculty feedback saved for '+faculty.name+' (Day '+activeDay+')');
     say('Faculty feedback saved.');
   }
+
+  function sampleDate(offset) {
+    var d = new Date();
+    d.setHours(12, 0, 0, 0);
+    d.setDate(d.getDate() - 13 + offset);
+    return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+  }
+  function seedSampleDataset() {
+    var centres=7, batches=5, participantsPerBatch=50, days=14, faculties=centres*batches;
+    var peopleCount=centres*batches*(participantsPerBatch+1), attendanceCount=peopleCount*days;
+    var totalOps=centres*batches + peopleCount + attendanceCount;
+    var confirmText='Load or refresh the PHFI sample dataset?\n\n7 centres × 5 batches × 50 participants = 1,750 participants.\nOne sample faculty member per batch = 35 faculty.\n14 attendance dates for all 1,785 people = 24,990 attendance records.\n\nTotal records to upsert: '+totalOps+'.\\nExisting non-sample data will not be deleted.';
+    if(!window.confirm(confirmText)) return;
+
+    var ops=[], firstDate=sampleDate(0), stamp=Date.now();
+    for(var c=1;c<=centres;c++){
+      var cc=String(c).padStart(2,'0'), centreId='DEMO-TC'+cc, centre='Sample Training Centre '+cc;
+      for(var b=1;b<=batches;b++){
+        var bb=String(b).padStart(2,'0'), batch='Batch '+b;
+        var sessionId='demo-session-c'+cc+'-b'+bb;
+        var facultyId='demo-fac-c'+cc+'-b'+bb;
+        var facultyName='Dr Sample Faculty C'+cc+' B'+bb;
+        var coordinator='Sample Coordinator '+cc;
+        ops.push({op:'set',col:'sessions',id:sessionId,data:{
+          center:centre,centreId:centreId,surveyor:coordinator,date:firstDate,batch:batch,
+          state:'Demo State',district:'Demo District',created:stamp,sampleDataset:'PHFI-7-centre-demo'
+        }});
+        ops.push({op:'set',col:'participants',id:facultyId,data:{
+          name:facultyName,sessionId:sessionId,ts:stamp,externalId:facultyId,category:'Faculty',
+          email:'faculty.c'+cc+'.b'+bb+'@example.test',designation:'Sample Faculty',specialty:'Public Health',
+          centreId:centreId,centre:centre,state:'Demo State',district:'Demo District',batch:batch,
+          module:'All modules',facultyId:'',facultyName:'',sampleDataset:'PHFI-7-centre-demo'
+        }});
+
+        var people=[{id:facultyId,name:facultyName,category:'Faculty'}];
+        for(var p=1;p<=participantsPerBatch;p++){
+          var pp=String(p).padStart(3,'0');
+          var personId='demo-person-c'+cc+'-b'+bb+'-p'+pp;
+          var personName='Dr Sample Participant C'+cc+' B'+bb+' P'+pp;
+          ops.push({op:'set',col:'participants',id:personId,data:{
+            name:personName,sessionId:sessionId,ts:stamp,externalId:personId,category:'Participant',
+            email:'p'+pp+'.c'+cc+'.b'+bb+'@example.test',designation:'Medical Officer',specialty:'General Medicine',
+            centreId:centreId,centre:centre,state:'Demo State',district:'Demo District',batch:batch,
+            module:'Module '+(((p-1)%6)+1),facultyId:facultyId,facultyName:facultyName,
+            sampleDataset:'PHFI-7-centre-demo'
+          }});
+          people.push({id:personId,name:personName,category:'Participant'});
+        }
+
+        for(var day=1;day<=days;day++){
+          var date=sampleDate(day-1), dd=String(day).padStart(2,'0');
+          people.forEach(function(person,index){
+            var v=(c*13+b*7+(index+1)*3+day*5)%20;
+            var status=v<2?'Absent':(v===2?'Late':'Present');
+            var suffix=person.category==='Faculty'?'faculty':'p'+String(index).padStart(3,'0');
+            var recordId='demo-att-c'+cc+'-b'+bb+'-'+suffix+'-d'+dd;
+            ops.push({op:'set',col:'attendance',id:recordId,data:{
+              kind:'attendance',sessionId:sessionId,participantId:person.id,name:person.name,category:person.category,
+              center:centre,surveyor:coordinator,batch:batch,date:date,day:day,status:status,
+              present:status!=='Absent',source:'Sample dataset',ts:new Date(date+'T09:00:00').getTime(),
+              sampleDataset:'PHFI-7-centre-demo'
+            }});
+          });
+        }
+      }
+    }
+
+    say('Uploading '+ops.length.toLocaleString()+' sample records to the shared dashboard...');
+    fetch('/api/bulk',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({ops:ops})
+    }).then(function(response){
+      return response.json().then(function(data){
+        if(!response.ok||!data.ok) throw new Error(data.error||'Server rejected the sample data');
+        return data;
+      });
+    }).then(function(result){
+      return fetch('/api/all').then(function(response){return response.json();});
+    }).then(function(data){
+      App.state=data;App.loaded=true;activeSessionId='demo-session-c01-b01';programmeStart=firstDate;activeDay=1;
+      App.log('Attendance Monitor','Sample data loaded: 7 centres, 35 batches, 1,750 participants, 35 faculty and 14 attendance dates.');
+      say('Dashboard updated: 7 centres · 35 batches · 1,750 participants · 35 faculty · 24,990 attendance records.');
+      App.request();
+    }).catch(function(error){
+      say('Sample data upload failed: '+error.message);
+      alert('Sample data upload failed. Please check the server deployment and try again. '+error.message);
+    });
+  }
+
   function render() {
     var app=document.getElementById('app'); app.textContent='';
     if(!App.loaded){app.appendChild(h('div',{class:'card empty'},['Loading training records...']));return;}
@@ -367,10 +457,28 @@
       h('p',{class:'mu'},['Use one CSV containing faculty and participants. Rows are grouped into centre, programme/batch and session date. Participants retain the faculty mapping supplied in the Faculty ID / Faculty Name columns.']),
       h('div',{class:'toolbar'},[
         h('button',{class:'b',onclick:downloadMasterTemplate},['Download sample CSV']),
+        h('button',{class:'b p',onclick:seedSampleDataset},['Load 7-centre sample data']),
         h('button',{class:'b p',onclick:function(){masterInput.click();}},['Upload completed master CSV']),
         masterInput
       ]),
-      h('p',{class:'muted'},['Required columns: person_name, category (Faculty or Participant), centre_name and programme_batch. Existing records are matched by Person ID or email within the same centre/batch session.'])
+      h('p',{class:'muted'},['Required columns: person_name, category (Faculty or Participant), centre_name and programme_batch. Existing records are matched by Person ID or email within the same centre/batch session. The demo loader creates 7 centres, 35 batches, 1,750 participants and 14 days of attendance.'])
+    ]));
+
+    var centreNames={};
+    sessions.forEach(function(x){centreNames[x.center]=true;});
+    var allParticipants=S().participants.filter(function(x){return x.category!=='Faculty';}).length;
+    var allAttendance=S().attendance;
+    var overallPresent=allAttendance.filter(function(x){return x.present===true;}).length;
+    var overallRate=allAttendance.length?Math.round(overallPresent*100/allAttendance.length):0;
+    app.appendChild(h('div',{class:'card'},[
+      h('h2',{},['Programme-wide overview']),
+      h('div',{class:'stats'},[
+        stat(Object.keys(centreNames).length,'Training centres'),
+        stat(sessions.length,'Batches / sessions'),
+        stat(allParticipants.toLocaleString(),'Participants'),
+        stat(allAttendance.length.toLocaleString(),'Attendance records'),
+        stat(allAttendance.length?overallRate+'%':'-','Overall present rate')
+      ])
     ]));
 
     var sessionSelect=h('select',{onchange:function(e){
@@ -492,7 +600,7 @@
       h('div',{class:'toolbar',style:'margin-top:8px'},[saveFaculty])
     ]));
 
-    var reviewRows=S().responses.filter(function(r){return r.sessionId===session.id&&(r.kind==='learning-review'||r.kind==='faculty-feedback');}).sort(function(a,b){return b.ts-a.ts;});
+    var reviewRows=S().reviews.filter(function(r){return r.sessionId===session.id;}).sort(function(a,b){return b.ts-a.ts;});
     var reviewTable=h('table',{},[h('tr',{},['Day / Date','Type','Name','Pre-test','Post-test','Ratings','Feedback'].map(function(x){return h('th',{},[x]);}))]);
     reviewRows.slice(0,100).forEach(function(r){
       var isFaculty=r.kind==='faculty-feedback';

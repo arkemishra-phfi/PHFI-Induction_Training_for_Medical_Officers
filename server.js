@@ -4,11 +4,11 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 
-const COLS = ['sessions', 'participants', 'responses', 'log', 'config'];
+const COLS = ['sessions', 'participants', 'responses', 'attendance', 'reviews', 'log', 'config'];
 const ID = /^[\w-]{1,64}$/;
 const cache = {};
 COLS.forEach(c => (cache[c] = {}));
-let persist = { set: async () => {}, del: async () => {} };
+let persist = { set: async () => {}, del: async () => {}, bulk: async () => {} };
 const clients = new Set();
 
 const snapshot = () => {
@@ -31,9 +31,30 @@ async function init() {
     await pool.query('create table if not exists docs (col text not null, id text not null, data jsonb not null, primary key (col, id))');
     const r = await pool.query('select col, id, data from docs');
     r.rows.forEach(x => { if (cache[x.col]) cache[x.col][x.id] = x.data; });
+
     persist = {
-      set: (c, i, d) => pool.query('insert into docs (col, id, data) values ($1, $2, $3::jsonb) on conflict (col, id) do update set data = excluded.data', [c, i, JSON.stringify(d)]),
-      del: (c, i) => pool.query('delete from docs where col = $1 and id = $2', [c, i])
+      set: (c, i, d) => pool.query(
+        'insert into docs (col, id, data) values ($1, $2, $3::jsonb) on conflict (col, id) do update set data = excluded.data',
+        [c, i, JSON.stringify(d)]
+      ),
+      del: (c, i) => pool.query('delete from docs where col = $1 and id = $2', [c, i]),
+      bulk: async rows => {
+        // 500 records per statement stays well below PostgreSQL's bind-parameter limit.
+        for (let offset = 0; offset < rows.length; offset += 500) {
+          const part = rows.slice(offset, offset + 500);
+          const values = [];
+          const tuples = part.map((row, index) => {
+            const n = index * 3;
+            values.push(row.col, row.id, JSON.stringify(row.data));
+            return `($${n + 1}, $${n + 2}, $${n + 3}::jsonb)`;
+          });
+          await pool.query(
+            'insert into docs (col, id, data) values ' + tuples.join(', ') +
+            ' on conflict (col, id) do update set data = excluded.data',
+            values
+          );
+        }
+      }
     };
     console.log('Storage: Postgres');
   } else {
@@ -46,10 +67,16 @@ async function init() {
     const save = () => {
       clearTimeout(t);
       t = setTimeout(() => {
-        fs.writeFile(file + '.tmp', JSON.stringify(cache), err => { if (!err) fs.rename(file + '.tmp', file, () => {}); });
+        fs.writeFile(file + '.tmp', JSON.stringify(cache), err => {
+          if (!err) fs.rename(file + '.tmp', file, () => {});
+        });
       }, 300);
     };
-    persist = { set: async () => save(), del: async () => save() };
+    persist = {
+      set: async () => save(),
+      del: async () => save(),
+      bulk: async () => save()
+    };
     console.log('Storage: JSON file (' + file + ')');
   }
 }
@@ -79,7 +106,7 @@ async function trimLog() {
 }
 
 const app = express();
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '32mb' }));
 app.get('/healthz', (req, res) => res.send('ok'));
 app.get('/api/all', (req, res) => res.json(snapshot()));
 
@@ -103,6 +130,35 @@ app.post('/api/batch', async (req, res) => {
   } catch (e) {
     console.error(e);
     res.status(500).json({ ok: false });
+  }
+});
+
+// Bulk upsert is used by the one-click training sample-data loader.
+// Existing /api/batch remains unchanged for normal app interactions.
+app.post('/api/bulk', async (req, res) => {
+  const ops = Array.isArray(req.body && req.body.ops) ? req.body.ops : [];
+  if (!ops.length) return res.status(400).json({ ok: false, error: 'No operations supplied' });
+  if (ops.length > 30000) return res.status(413).json({ ok: false, error: 'Bulk request exceeds 30,000 operations' });
+
+  try {
+    const rows = [];
+    for (const op of ops) {
+      if (!op || op.op !== 'set' || !COLS.includes(op.col) || !ID.test(op.id || '') ||
+          !op.data || typeof op.data !== 'object' || Array.isArray(op.data)) continue;
+      const data = { ...(cache[op.col][op.id] || {}), ...op.data };
+      delete data.id;
+      rows.push({ col: op.col, id: op.id, data });
+    }
+    if (!rows.length) return res.status(400).json({ ok: false, error: 'No valid upsert operations supplied' });
+
+    await persist.bulk(rows);
+    rows.forEach(row => { cache[row.col][row.id] = row.data; });
+    await trimLog();
+    broadcast();
+    res.json({ ok: true, applied: rows.length });
+  } catch (e) {
+    console.error('Bulk import failed:', e);
+    res.status(500).json({ ok: false, error: 'Bulk import could not be saved' });
   }
 });
 
