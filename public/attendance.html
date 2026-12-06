@@ -47,7 +47,7 @@
 (function () {
   'use strict';
   var h = App.h, uid = App.uid, S = function () { return App.state; };
-  var activeSessionId = '', activeDay = 1, programmeStart = '';
+  var activeSessionId = '', activeDay = 1, programmeStart = '', selectedCentre = '', selectedBatch = '';
   var flash = '', flashTimer = null;
 
   function say(message) {
@@ -431,7 +431,7 @@
     }).then(function(result){
       return fetch('/api/all').then(function(response){return response.json();});
     }).then(function(data){
-      App.state=data;App.loaded=true;activeSessionId='demo-session-c01-b01';programmeStart=firstDate;activeDay=1;
+      App.state=data;App.loaded=true;activeSessionId='demo-session-c01-b01';selectedCentre='Sample Training Centre 01';selectedBatch='Batch 1';programmeStart=firstDate;activeDay=1;
       App.log('Attendance Monitor','Sample data loaded: 7 centres, 35 batches, 1,750 participants, 35 faculty and 14 attendance dates.');
       say('Dashboard updated: 7 centres · 35 batches · 1,750 participants · 35 faculty · 24,990 attendance records.');
       App.request();
@@ -448,7 +448,12 @@
     if(!activeSessionId&&sessions.length){activeSessionId=sessions[0].id;programmeStart=sessions[0].date||today();}
     if(!sessions.some(function(s){return s.id===activeSessionId;})&&sessions.length){activeSessionId=sessions[0].id;programmeStart=sessions[0].date||today();}
     var session=currentSession();
-    if(!programmeStart)programmeStart=(session&&session.date)||today();
+    if(session){
+      selectedCentre=selectedCentre||session.center||'';
+      selectedBatch=selectedBatch||session.batch||'';
+      programmeStart=programmeStart||session.date||today();
+    }
+    if(!programmeStart)programmeStart=today();
     if(flash)app.appendChild(h('div',{class:'okmsg'},[flash]));
 
     var masterInput=h('input',{type:'file',accept:'.csv,text/csv',class:'file-hidden',onchange:function(e){if(e.target.files[0])importMasterCSV(e.target.files[0]);e.target.value='';}});
@@ -481,16 +486,73 @@
       ])
     ]));
 
-    var sessionSelect=h('select',{onchange:function(e){
-      activeSessionId=e.target.value;
-      var selected=currentSession();programmeStart=(selected&&selected.date)||today();activeDay=1;App.request();
-    }},sessions.map(function(s){var o=h('option',{value:s.id},[s.center+' · '+(s.batch||'No batch')+' · '+(s.date||'No date')]);if(s.id===activeSessionId)o.selected=true;return o;}));
-    var startInput=h('input',{type:'date',value:programmeStart,onchange:function(e){programmeStart=e.target.value||today();App.request();}});
-    var daySelect=h('select',{onchange:function(e){activeDay=Number(e.target.value);App.request();}},Array.from({length:14},function(_,i){var n=i+1,o=h('option',{value:n},['Day '+n+' · '+dateForDay(n)]);if(n===activeDay)o.selected=true;return o;}));
+    var centres=[];
+    sessions.forEach(function(s){
+      if(s.center && centres.indexOf(s.center)<0)centres.push(s.center);
+    });
+    centres.sort(function(a,b){return a.localeCompare(b);});
+    if(centres.indexOf(selectedCentre)<0)selectedCentre=(session&&session.center)||centres[0]||'';
+
+    var centreSelect=h('select',{onchange:function(e){
+      selectedCentre=e.target.value;
+      var matching=sessions.filter(function(x){return x.center===selectedCentre;});
+      var batches=[];
+      matching.forEach(function(x){if(x.batch&&batches.indexOf(x.batch)<0)batches.push(x.batch);});
+      batches.sort(function(a,b){return a.localeCompare(b,undefined,{numeric:true});});
+      selectedBatch=batches[0]||'';
+      var selected=matching.find(function(x){return x.batch===selectedBatch;})||matching[0]||null;
+      activeSessionId=selected?selected.id:'';
+      programmeStart=(selected&&selected.date)||today();
+      activeDay=1;
+      App.request();
+    }},centres.map(function(name){
+      var o=h('option',{value:name},[name]);if(name===selectedCentre)o.selected=true;return o;
+    }));
+
+    var centreSessions=sessions.filter(function(x){return x.center===selectedCentre;});
+    var batches=[];
+    centreSessions.forEach(function(x){if(x.batch&&batches.indexOf(x.batch)<0)batches.push(x.batch);});
+    batches.sort(function(a,b){return a.localeCompare(b,undefined,{numeric:true});});
+    if(batches.indexOf(selectedBatch)<0)selectedBatch=(session&&session.center===selectedCentre?session.batch:'')||batches[0]||'';
+
+    var batchSelect=h('select',{onchange:function(e){
+      selectedBatch=e.target.value;
+      var selected=centreSessions.find(function(x){return x.batch===selectedBatch;})||null;
+      activeSessionId=selected?selected.id:'';
+      programmeStart=(selected&&selected.date)||today();
+      activeDay=1;
+      App.request();
+    }},batches.map(function(name){
+      var o=h('option',{value:name},[name]);if(name===selectedBatch)o.selected=true;return o;
+    }));
+
+    session= sessions.find(function(x){return x.center===selectedCentre&&x.batch===selectedBatch;}) || session;
+    if(session){
+      activeSessionId=session.id;
+      programmeStart=session.date||programmeStart||today();
+    }
+
+    var dateSelect=h('select',{onchange:function(e){
+      var chosen=e.target.value;
+      var start=new Date(programmeStart+'T12:00:00');
+      var target=new Date(chosen+'T12:00:00');
+      var diff=Math.round((target-start)/86400000);
+      if(diff>=0&&diff<14)activeDay=diff+1;
+      App.request();
+    }},Array.from({length:14},function(_,i){
+      var date=dateForDay(i+1),o=h('option',{value:date},[date]);
+      if(i+1===activeDay)o.selected=true;
+      return o;
+    }));
+
     app.appendChild(h('div',{class:'card'},[
-      h('h2',{},['Select training centre / programme']),
-      h('div',{class:'toolbar'},[sessionSelect,startInput,daySelect]),
-      h('p',{class:'muted'},[session?'Selected centre: '+session.center+' · Programme: '+(session.batch||'')+' · Day '+activeDay+' date: '+dateForDay(activeDay):'Upload the master CSV to create your centre rosters.'])
+      h('h2',{},['Attendance filters']),
+      h('div',{class:'formrow'},[
+        h('div',{},[h('label',{},['Training Centre']),centreSelect]),
+        h('div',{},[h('label',{},['Batch']),batchSelect]),
+        h('div',{},[h('label',{},['Attendance Date']),dateSelect])
+      ]),
+      h('p',{class:'muted'},[session?'Showing '+session.center+' · '+(session.batch||'')+' · '+dateForDay(activeDay)+' (Day '+activeDay+' of 14)':'Choose a centre and batch, or upload the master CSV.'])
     ]));
 
     if(!session){
