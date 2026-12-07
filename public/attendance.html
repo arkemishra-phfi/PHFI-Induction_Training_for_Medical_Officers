@@ -579,17 +579,24 @@
     var markMissing=h('input',{type:'checkbox'});
     markMissing.checked=false;
     var table=h('table',{},[
-      h('tr',{},['Participant / Faculty','Category','Module','Assigned faculty','Email','Attendance status'].map(function(x){return h('th',{},[x]);}))
+      h('tr',{},['Participant / Faculty','Category','Module','Assigned faculty','Pre-test score','Post-test score','Attendance status'].map(function(x){return h('th',{},[x]);}))
     ]);
     attendance.forEach(function(item){
       var p=item.person;
       var status=h('select',{class:'table-status',onchange:function(e){changeAttendance(p.id,e.target.value);}},['Pending','Present','Absent','Late'].map(function(x){var o=h('option',{value:x},[x]);if(x===item.status)o.selected=true;return o;}));
       var faculty=p.facultyName||p.facultyId||'-';
+      var review=S().reviews.find(function(r){
+        return r.kind==='learning-review'&&r.sessionId===session.id&&r.participantId===p.id&&Number(r.day)===Number(activeDay);
+      });
+      var preScore=review&&review.preTest!==''&&review.preTest!=null?String(review.preTest)+'%':'—';
+      var postScore=review&&review.postTest!==''&&review.postTest!=null?String(review.postTest)+'%':'—';
       table.appendChild(h('tr',{},[
         h('td',{},[p.name]),
         h('td',{},[p.category||'Participant']),
+        h('td',{},[p.module||'-']),
         h('td',{},[faculty]),
-        h('td',{},[p.email||'-']),
+        h('td',{},[preScore]),
+        h('td',{},[postScore]),
         h('td',{},[status])
       ]));
     });
